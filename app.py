@@ -16,6 +16,8 @@ from datetime import datetime
 import plotly.graph_objects as go
 
 st.set_page_config(page_title="Gold & Crypto AI Trade Analyzer", layout="wide", initial_sidebar_state="expanded")
+# --- เรียลไทม์: รีเฟรชหน้าเองทุก 30 วินาที (ใกล้เรียลไทม์ที่สุดโดยไม่ต้องกด) ---
+st.markdown('<meta http-equiv="refresh" content="30">', unsafe_allow_html=True)
 
 SETTINGS_FILE = "settings.json"
 
@@ -36,11 +38,16 @@ DEFAULTS = {
     "show_arr": True,
     "alert_on": True,
     "arr_price": 58072.35,
-    "use_manual_plan": False,
+    "use_manual_plan": False,  # ล็อคเป็น AI Auto - ไม่ต้องตั้งราคาเอง
     "manual_entry": 0.0,
     "manual_tp": 0.0,
     "manual_sl": 0.0,
     "sr_lookback": 100,
+    "gold_qty": 1.0,
+    "crypto_qty": 1.0,
+    "target_profit": 1000.0,
+    "use_realtime": True,
+    "alert_profit": True,
     "show_table": True,
 }
 
@@ -168,7 +175,23 @@ def calc_sr(df, lookback=100):
         last = float(df["Close"].iloc[-1]) if len(df) else 0
         return last*0.99, last*1.01
 
-@st.cache_data(ttl=60, show_spinner=False)
+import urllib.request
+
+def get_binance_realtime(symbol_usd):
+    """ดึงราคาเรียลไทม์จาก Binance (เร็วสุดสำหรับ Crypto) - ไม่ต้องใช้ key"""
+    try:
+        # BTC-USD -> BTCUSDT
+        sym = symbol_usd.replace("-USD","").replace("-USDT","") + "USDT"
+        url = f"https://api.binance.com/api/v3/ticker/price?symbol={sym}"
+        req = urllib.request.Request(url, headers={"User-Agent":"Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            import json as _js
+            d = _js.loads(r.read().decode())
+            return float(d["price"])
+    except Exception:
+        return None
+
+@st.cache_data(ttl=15, show_spinner=False)
 def fetch_data(ticker, timeframe, period):
     df = yf.download(ticker, interval=timeframe, period=period, progress=False, auto_adjust=False)
     if df is None or len(df)==0:
@@ -236,11 +259,12 @@ with st.sidebar:
     st.number_input("เงินทุน (THB)", min_value=1000.0, step=1000.0, key="capital", on_change=save_all, format="%.0f")
     st.number_input("TP x ATR", min_value=0.5, max_value=10.0, step=0.10, key="tp_mult", on_change=save_all)
     st.number_input("SL x ATR", min_value=0.3, max_value=5.0, step=0.10, key="sl_mult", on_change=save_all)
-    st.checkbox("ใช้ Entry / TP / SL เอง (ไม่ใช้ AI คำนวณ)", key="use_manual_plan", on_change=save_all)
-    if st.session_state["use_manual_plan"]:
-        st.number_input("Entry เอง", key="manual_entry", on_change=save_all)
-        st.number_input("TP เอง", key="manual_tp", on_change=save_all)
-        st.number_input("SL เอง", key="manual_sl", on_change=save_all)
+    st.info("🤖 AI คำนวณเองอัตโนมัติจากกราฟ ไม่ต้องตั้งราคาเอง")
+    # ล็อคให้เป็น AI Auto เสมอ ไม่ว่าจะเคยติ๊ก manual ไว้
+    st.session_state["use_manual_plan"] = False
+    st.session_state["manual_entry"] = 0.0
+    st.session_state["manual_tp"] = 0.0
+    st.session_state["manual_sl"] = 0.0
 
     st.divider()
     st.markdown("**📊 กราฟ & การแสดงผล**")
@@ -256,6 +280,15 @@ with st.sidebar:
     st.markdown("**🔔 แจ้งเตือน & ราคา ARR**")
     st.checkbox("เปิดแจ้งเตือนใกล้ S/R", key="alert_on", on_change=save_all)
     st.number_input("ราคาทอง ARR ต่อบาท (ใส่เอง = ใช้ราคานี้)", key="arr_price", on_change=save_all)
+
+    st.divider()
+    st.markdown("**🤖 AI แจ้งเตือนกำไร 1,000+**")
+    st.caption("AI จะหาจุดซื้อที่ Support แล้วคิดจุดขายที่กำไรถึง 1,000 ฿ ให้เลย")
+    st.checkbox("ใช้ราคาเรียลไทม์ (รีเฟรชเอง 30 วิ)", key="use_realtime", on_change=save_all)
+    st.checkbox("เปิดแจ้งเตือนกำไร 1,000+", key="alert_profit", on_change=save_all)
+    st.number_input("จำนวนทองที่ถือ (บาททอง)", min_value=0.1, max_value=100.0, step=0.5, key="gold_qty", on_change=save_all)
+    st.number_input("จำนวนเหรียญที่ถือ (Crypto)", min_value=0.001, max_value=1000.0, step=0.1, key="crypto_qty", on_change=save_all)
+    st.number_input("กำไรเป้าหมาย (THB)", min_value=100.0, max_value=100000.0, step=100.0, key="target_profit", on_change=save_all)
 
     if st.button("🔄 รีเฟรชข้อมูล", use_container_width=True):
         st.cache_data.clear()
@@ -298,29 +331,36 @@ ema20 = float(df["EMA20"].iloc[-1])
 ema50 = float(df["EMA50"].iloc[-1])
 rsi = float(df["RSI"].iloc[-1]) if not pd.isna(df["RSI"].iloc[-1]) else 50
 
-# AI Plan
-if st.session_state["use_manual_plan"] and st.session_state["manual_entry"]>0:
-    entry = float(st.session_state["manual_entry"])
-    tp = float(st.session_state["manual_tp"]) if st.session_state["manual_tp"]>0 else entry + atr*st.session_state["tp_mult"]
-    sl = float(st.session_state["manual_sl"]) if st.session_state["manual_sl"]>0 else entry - atr*st.session_state["sl_mult"]
-    direction = "BUY (Manual)" if tp>entry else "SELL (Manual)"
+# AI Plan - คำนวณเอง 100% จากกราฟ ไม่ต้องตั้งราคาเอง
+# กติกา AI: Entry = Support ที่กราฟชนแล้วเด้ง (จุดซื้อถูกสุด) / ถ้าราคาอยู่เหนือ EMA ให้ Entry = ราคาปัจจุบันที่ใกล้ Support ที่สุด
+# TP = Entry + กำไรเป้าหมาย / จำนวนที่ถือ (เช่น ถือ 1 บาท อยากได้ 1000 = TP ต้อง +1000)
+# SL = Entry - ATR x SL_mult
+target_profit_auto = float(st.session_state.get("target_profit", 1000.0))
+gold_qty_auto = float(st.session_state.get("gold_qty", 1.0))
+crypto_qty_auto = float(st.session_state.get("crypto_qty", 1.0))
+# คำนวณ TP ตามกำไร 1000+ ก่อน เพื่อให้ Entry/TP ในกล่องซ้ายตรงกับกล่อง AI กำไร
+if st.session_state["asset_type"] == "Gold (ทอง)":
+    # ทอง: TP ใน USD = Entry + (1000 / จำนวนบาท) แปลงกลับเป็น USD
+    profit_per_baht_usd = (target_profit_auto / max(gold_qty_auto, 0.1)) / (usdthb/31.1035*0.965)
 else:
-    # กติกาง่าย: อยู่เหนือ EMA + RSI ไม่ overbought = BUY, ต่ำกว่า = SELL
-    if last > ema20 and last > ema50 and rsi < 70:
-        direction = "BUY"
-        entry = last
-        tp = entry + atr*float(st.session_state["tp_mult"])
-        sl = entry - atr*float(st.session_state["sl_mult"])
-    elif last < ema20 and last < ema50 and rsi > 30:
-        direction = "SELL"
-        entry = last
-        tp = entry - atr*float(st.session_state["tp_mult"])
-        sl = entry + atr*float(st.session_state["sl_mult"])
-    else:
-        direction = "WAIT"
-        entry = last
-        tp = entry + atr*float(st.session_state["tp_mult"])
-        sl = entry - atr*float(st.session_state["sl_mult"])
+    profit_per_baht_usd = (target_profit_auto / max(crypto_qty_auto, 0.001) / max(usdthb,1))
+
+if last > ema20 and last > ema50 and rsi < 70:
+    direction = "BUY"
+    # Entry = Support ถ้าราคาอยู่ไม่ไกล Support เกิน 1.5 ATR ไม่งั้น Entry = ราคาปัจจุบัน (ไม่ให้ไล่ราคา)
+    entry = float(support) if abs(last - support) < atr*1.5 else float(last)
+    tp = entry + profit_per_baht_usd
+    sl = entry - atr*float(st.session_state["sl_mult"])
+elif last < ema20 and last < ema50 and rsi > 30:
+    direction = "SELL"
+    entry = float(resistance) if abs(last - resistance) < atr*1.5 else float(last)
+    tp = entry - profit_per_baht_usd
+    sl = entry + atr*float(st.session_state["sl_mult"])
+else:
+    direction = "WAIT - รอราคาลงมา Support"
+    entry = float(support)  # บอกเลยว่าให้เข้าที่ Support เท่าไหร่
+    tp = entry + profit_per_baht_usd
+    sl = entry - atr*float(st.session_state["sl_mult"])
 
 rr = abs(tp-entry)/abs(entry-sl) if entry!=sl else 0
 # ราคา THB / ทองไทย
@@ -329,6 +369,50 @@ price_thb = last * usdthb if st.session_state["asset_type"]=="Gold (ทอง)" 
 # สูตรประมาณ: (GC USD/oz * USDTHB / 31.1035) * 0.965 + ค่ากำเหน็จประมาณ
 gold_thai_calc = (last * usdthb / 31.1035) * 0.965 if st.session_state["asset_type"]=="Gold (ทอง)" else 0
 gold_thai_show = float(st.session_state["arr_price"]) if st.session_state["arr_price"]>0 else gold_thai_calc
+
+# --- AI คิดจุดซื้อ-ขาย กำไร 1000+ ---
+# ใช้ราคาเรียลไทม์ Binance สำหรับ Crypto ถ้าเปิดไว้
+realtime_price = None
+if st.session_state.get("use_realtime") and st.session_state["asset_type"] != "Gold (ทอง)":
+    realtime_price = get_binance_realtime(active_ticker)
+    if realtime_price is not None:
+        last = float(realtime_price)
+        # อัพเดตราคา THB ตามราคาสด
+        price_thb = last * usdthb
+        gold_thai_calc = (last * usdthb / 31.1035) * 0.965 if st.session_state["asset_type"]=="Gold (ทอง)" else 0
+
+target_profit = float(st.session_state.get("target_profit", 1000.0))
+gold_qty = float(st.session_state.get("gold_qty", 1.0))
+crypto_qty = float(st.session_state.get("crypto_qty", 1.0))
+
+# แปลง Support/Resistance เป็นราคาทองไทยต่อบาท (สำหรับทอง)
+if st.session_state["asset_type"] == "Gold (ทอง)":
+    support_thai = (support * usdthb / 31.1035) * 0.965
+    resistance_thai = (resistance * usdthb / 31.1035) * 0.965
+    current_thai = gold_thai_show if gold_thai_show>0 else gold_thai_calc
+    # AI Buy = ใกล้ Support ที่สุด, AI Sell = Buy + กำไรเป้าหมาย / จำนวนบาท
+    ai_buy_thai = support_thai
+    ai_sell_thai = ai_buy_thai + (target_profit / max(gold_qty, 0.1))
+    profit_now_thai = (current_thai - ai_buy_thai) * gold_qty
+    profit_now_usd = (last - support) * (usdthb/31.1035*0.965) * gold_qty
+    # จุดขายในหน่วย USD สำหรับวาดบนกราฟ
+    ai_buy_usd = support
+    ai_sell_usd = support + (target_profit / max(gold_qty,0.1)) / (usdthb/31.1035*0.965)
+else:
+    # Crypto: กำไร THB = (ราคาปัจจุบัน - Entry) * USDTHB * จำนวนเหรียญ
+    ai_buy_usd = support
+    ai_sell_usd = support + (target_profit / max(crypto_qty,0.001) / max(usdthb,1))
+    ai_buy_thai = ai_buy_usd * usdthb
+    ai_sell_thai = ai_sell_usd * usdthb
+    current_thai = last * usdthb
+    profit_now_thai = (last - ai_buy_usd) * usdthb * crypto_qty
+    profit_now_usd = (last - ai_buy_usd) * crypto_qty
+    support_thai = support * usdthb
+    resistance_thai = resistance * usdthb
+
+is_profit_hit = profit_now_thai >= target_profit
+is_near_buy = abs(last - ai_buy_usd) / max(atr, 0.0001) < 0.8
+
 
 # ---------- LAYOUT ----------
 col_left, col_right = st.columns([1, 2.2])
@@ -345,6 +429,24 @@ with col_left:
     st.metric("RSI", f"{rsi:.1f}")
     st.metric("Support", f"{support:,.2f}")
     st.metric("Resistance", f"{resistance:,.2f}")
+    st.markdown("---")
+    st.markdown("### 🎯 AI จุดกำไร 1,000+")
+    if st.session_state.get("alert_profit"):
+        if st.session_state["asset_type"] == "Gold (ทอง)":
+            st.metric("AI จุดซื้อ (ทองไทย/บาท)", f"{ai_buy_thai:,.2f} ฿")
+            st.metric("AI จุดขาย กำไร 1,000+", f"{ai_sell_thai:,.2f} ฿")
+            st.metric("กำไรตอนนี้ (ถ้าซื้อที่ Support)", f"{profit_now_thai:,.0f} ฿")
+        else:
+            st.metric("AI จุดซื้อ", f"{ai_buy_usd:,.2f} USD")
+            st.metric("AI จุดขาย กำไร 1,000+", f"{ai_sell_usd:,.2f} USD")
+            st.metric("กำไรตอนนี้", f"{profit_now_thai:,.0f} ฿")
+        if is_profit_hit:
+            st.success(f"🎉 ถึงจุดขายแล้ว! กำไร {profit_now_thai:,.0f} ฿ เกิน {target_profit:,.0f} ฿ แล้ว ขายได้เลย!")
+            st.balloons()
+        elif is_near_buy:
+            st.info(f"📍 ราคาใกล้จุดซื้อ AI แล้ว ({last:,.2f}) รอซื้อที่ {ai_buy_usd:,.2f} แล้วขายที่ {ai_sell_usd:,.2f} = กำไร {target_profit:,.0f} ฿")
+        else:
+            st.caption(f"รอราคาลงมาที่จุดซื้อ {ai_buy_usd:,.2f} แล้วขายที่ {ai_sell_usd:,.2f} จะได้กำไร {target_profit:,.0f} ฿")
     st.markdown(f"**ทุน:** {float(st.session_state['capital']):,.0f} THB")
     st.markdown(f"**TP x ATR:** {st.session_state['tp_mult']} | **SL x ATR:** {st.session_state['sl_mult']}")
     if st.session_state["alert_on"]:
@@ -386,6 +488,10 @@ with col_right:
         fig.add_hline(y=entry, line_color="blue", annotation_text=f"Entry {entry:,.2f}")
         fig.add_hline(y=tp, line_color="green", annotation_text=f"TP {tp:,.2f}")
         fig.add_hline(y=sl, line_color="red", annotation_text=f"SL {sl:,.2f}")
+        # เส้น AI กำไร 1000+
+        if st.session_state.get("alert_profit"):
+            fig.add_hline(y=ai_buy_usd, line_dash="dot", line_color="blue", annotation_text=f"AI ซื้อ {ai_buy_usd:,.2f}")
+            fig.add_hline(y=ai_sell_usd, line_dash="dot", line_color="purple", annotation_text=f"AI ขาย +{target_profit:,.0f}฿ {ai_sell_usd:,.2f}")
     fig.update_layout(height=520, xaxis_rangeslider_visible=True, margin=dict(l=10,r=10,t=10,b=10), dragmode="zoom")
     st.plotly_chart(fig, use_container_width=True)
 
@@ -396,4 +502,4 @@ with col_right:
         cols = [c for c in ["Time","Open","High","Low","Close","EMA20","EMA50","ATR","RSI"] if c in show.columns]
         st.dataframe(show[cols].sort_values("Time", ascending=False), use_container_width=True, height=320)
 
-st.caption("⚠️ ข้อมูลจาก Yahoo Finance ดีเลย์ 1-5 นาที ไม่ใช่ tick-by-tick แบบโบรกเกอร์ ใช้ดูเทรนด์/แผนเทรด เช็คราคาสดในแอปเทรดก่อนกดซื้อขายจริง | ค่าเมนูซ้ายล็อคอัตโนมัติใน URL + settings.json เปิดใหม่ได้ค่าล่าสุดเสมอ")
+st.caption("⚡ เรียลไทม์: Crypto ดึงสดจาก Binance ทุก 15 วิ + หน้ารีเฟรชเองทุก 30 วิ | ทอง GC=F ดึงจาก Yahoo ดีเลย์ 1-2 นาที | AI จะแจ้งเตือนเมื่อกำไรถึงเป้า 1,000 ฿+ ⚠️ ข้อมูลจาก Yahoo Finance ดีเลย์ ไม่ใช่ tick-by-tick แบบโบรกเกอร์ ใช้ดูเทรนด์/แผนเทรด เช็คราคาสดในแอปเทรดก่อนกดซื้อขายจริง | ค่าเมนูซ้ายล็อคอัตโนมัติใน URL + settings.json เปิดใหม่ได้ค่าล่าสุดเสมอ")
