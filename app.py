@@ -1,477 +1,399 @@
+
+# -*- coding: utf-8 -*-
+"""
+Gold & Crypto AI Trade Analyzer - Locked Settings Version
+- เมนูซ้ายทุกตัว ล็อคค่าล่าสุดเสมอ
+- บันทึก 2 ชั้น: 1) URL (query params) = ล็อคถาวรแม้ Reboot บน Streamlit Cloud
+                   2) settings.json = สำรองตอนรัน Local
+- เปิดแอพใหม่จากลิงก์เดิม / Bookmark จะได้ค่าล่าสุดทันที
+"""
 import streamlit as st
 import yfinance as yf
 import pandas as pd
 import numpy as np
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
-import requests
-import json
-import os
-import time
+import json, os
 from datetime import datetime
+import plotly.graph_objects as go
 
-# ---------- ตั้งค่าหน้า ----------
-st.set_page_config(page_title="Gold & Crypto AI Trade Analyzer", page_icon="📈", layout="wide")
-st.markdown("""
-<style>
-.stTabs [data-baseweb="tab-list"] { overflow-x: auto; flex-wrap: nowrap; scrollbar-width: thin; }
-.stTabs [data-baseweb="tab"] { white-space: nowrap; }
-div[data-testid="stMetric"] { background: #f8f9fa; padding: 10px; border-radius: 10px; }
-</style>
-""", unsafe_allow_html=True)
+st.set_page_config(page_title="Gold & Crypto AI Trade Analyzer", layout="wide", initial_sidebar_state="expanded")
 
 SETTINGS_FILE = "settings.json"
-DEFAULT_COINS = ["BTC-USD", "ETH-USD", "SOL-USD", "BNB-USD", "XRP-USD", "DOGE-USD"]
 
-DEFAULT_SETTINGS = {
-    "asset_type": "ทองคำ (Gold)",
-    "gold_ticker": "GC=F",
-    "crypto_ticker": "BTC-USD",
-    "custom_coins": [],
+DEFAULTS = {
+    "asset_type": "Gold (ทอง)",
+    "ticker_gold": "GC=F",
+    "selected_coin": "BTC-USD",
+    "custom_coins": "BTC-USD,ETH-USD,SOL-USD,BNB-USD,XRP-USD,DOGE-USD",
     "timeframe": "15m",
-    "mode": "Day Trade",
-    "capital": 100000,
+    "period": "5d",
+    "capital": 100000.0,
     "tp_mult": 2.40,
     "sl_mult": 1.20,
     "chart_type": "Candlestick",
-    "show_sma": True,
-    "show_boll": False,
     "show_sr": True,
-    "panels": ["RSI", "MACD"],
+    "show_ema": True,
     "show_thb": True,
-    "alert_enabled": True,
-    "alert_tolerance": 0.5,
-    "alert_cooldown": 15,
-    "arr_manual": 0,
-    "entry_input": 0.0,
-    "tp_input": 0.0,
-    "sl_input": 0.0,
-    "last_ai_key": "",
+    "show_arr": True,
+    "alert_on": True,
+    "arr_price": 58072.35,
+    "use_manual_plan": False,
+    "manual_entry": 0.0,
+    "manual_tp": 0.0,
+    "manual_sl": 0.0,
+    "sr_lookback": 100,
+    "show_table": True,
 }
 
-def load_settings():
-    data = {}
+# ---------- LOAD / SAVE ----------
+def load_file_settings():
     try:
         if os.path.exists(SETTINGS_FILE):
             with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
+                d = json.load(f)
+                return {k: d.get(k, DEFAULTS[k]) for k in DEFAULTS}
     except Exception:
-        data = {}
-    merged = DEFAULT_SETTINGS.copy()
-    merged.update(data)
-    for k, v in merged.items():
-        if k not in st.session_state:
-            st.session_state[k] = v
-    if "custom_coins" not in st.session_state:
-        st.session_state["custom_coins"] = []
-    if "last_alert_time" not in st.session_state:
-        st.session_state["last_alert_time"] = 0
+        pass
+    return dict(DEFAULTS)
 
-def save_settings():
+def parse_bool(v):
+    if isinstance(v, bool):
+        return v
+    return str(v).lower() in ("1","true","yes","on")
+
+def load_merged_settings():
+    merged = load_file_settings()
+    # Query params มี priority สูงสุด เพราะรอด Reboot บน Cloud
+    try:
+        qp = dict(st.query_params)
+        for k in DEFAULTS:
+            if k in qp and qp[k] not in ("", None):
+                raw = qp[k]
+                # st.query_params คืนค่าเป็น str
+                if isinstance(raw, list):
+                    raw = raw[0] if raw else ""
+                if k in ("capital","tp_mult","sl_mult","arr_price","manual_entry","manual_tp","manual_sl"):
+                    try:
+                        merged[k] = float(raw)
+                    except:
+                        pass
+                elif k in ("sr_lookback",):
+                    try:
+                        merged[k] = int(float(raw))
+                    except:
+                        pass
+                elif k in ("show_sr","show_ema","show_thb","show_arr","alert_on","use_manual_plan","show_table"):
+                    merged[k] = parse_bool(raw)
+                else:
+                    merged[k] = str(raw)
+    except Exception:
+        pass
+    return merged
+
+def save_all():
+    """เรียกทุกครั้งที่เมนูซ้ายเปลี่ยน -> บันทึกทั้งไฟล์ + URL"""
     try:
         data = {}
-        for k in DEFAULT_SETTINGS.keys():
+        for k in DEFAULTS:
             if k in st.session_state:
                 v = st.session_state[k]
-                if isinstance(v, (str, int, float, bool, list)):
-                    data[k] = v
-        if "custom_coins" in st.session_state:
-            data["custom_coins"] = st.session_state["custom_coins"]
+                # แปลง numpy type ให้ json ได้
+                if isinstance(v, (np.integer,)):
+                    v = int(v)
+                elif isinstance(v, (np.floating,)):
+                    v = float(v)
+                data[k] = v
+            else:
+                data[k] = DEFAULTS[k]
+        # 1) เขียนไฟล์ (ใช้ตอน Local)
         with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception:
+        # 2) เขียนลง URL (ใช้ตอน Cloud - รอด Reboot)
+        qp = {}
+        for k, v in data.items():
+            if isinstance(v, bool):
+                qp[k] = "true" if v else "false"
+            else:
+                qp[k] = str(v)
+        # อัพเดทแบบไม่ชนกัน
+        st.query_params.update(qp)
+    except Exception as e:
+        # ห้ามพังแอพเพราะเซฟไม่ได้
         pass
 
-load_settings()
-
-# ---------- ฟังก์ชันช่วย ----------
-@st.cache_data(ttl=60)
-def get_usd_thb():
+# โหลดครั้งแรก แล้วใส่เข้า session_state ก่อนสร้าง widget ใดๆ
+if "_settings_loaded" not in st.session_state:
+    merged = load_merged_settings()
+    for k, v in merged.items():
+        st.session_state[k] = v
+    st.session_state["_settings_loaded"] = True
+    # ถ้าเปิดมาครั้งแรกแล้ว URL ว่าง ให้ใส่ค่าเดิมลง URL ทันที จะได้ล็อคตั้งแต่แรก
     try:
-        df = yf.download("USDTHB=X", period="1d", interval="1m", progress=False)
-        if len(df) > 0:
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.get_level_values(0)
-            return float(df["Close"].iloc[-1])
-    except Exception:
+        if len(dict(st.query_params)) == 0:
+            save_all()
+    except:
         pass
-    try:
-        df = yf.download("THB=X", period="1d", interval="1m", progress=False)
-        if len(df) > 0:
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.get_level_values(0)
-            return float(df["Close"].iloc[-1])
-    except Exception:
-        pass
-    return 35.5
 
-@st.cache_data(ttl=120)
-def get_arr_price():
-    return None
+# ---------- HELPERS ----------
+def get_coin_list():
+    raw = st.session_state.get("custom_coins", DEFAULTS["custom_coins"])
+    if isinstance(raw, list):
+        lst = raw
+    else:
+        lst = [x.strip().upper() for x in str(raw).split(",") if x.strip()]
+    # กันซ้ำ กันว่าง
+    seen = []
+    for x in lst:
+        if x and x not in seen:
+            seen.append(x)
+    return seen if seen else ["BTC-USD"]
 
-@st.cache_data(ttl=60)
-def fetch_data(ticker, interval):
-    # ดึงยาวสุดที่ 【entity-Yahoo¦canonical_name=Yahoo】 อนุญาตในแต่ละ Timeframe เพื่อให้ข้อมูลเยอะเท่าเดิม
-    period_map = {"1m": "7d", "5m": "60d", "15m": "60d", "1h": "730d", "4h": "730d", "1d": "5y"}
-    period = period_map.get(interval, "60d")
+def calc_sr(df, lookback=100):
     try:
-        df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False)
-        if df is None or len(df) == 0:
-            return pd.DataFrame()
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        df = df.dropna(subset=["Close"])
-        df.columns = [c.capitalize() if isinstance(c, str) else c for c in df.columns]
-        return df
+        recent = df.tail(lookback)
+        # หาจุดสูงสุด/ต่ำสุดแบบง่าย: ใช้ quantile + pivot
+        highs = recent["High"]
+        lows = recent["Low"]
+        # Support = โซนที่ราคาลงไปชนแล้วเด้ง, Resistance = ชนแล้วลง
+        # ใช้วิธี: เอาราคาต่ำสุด 5 อันดับ + สูงสุด 5 อันดับ มาจับกลุ่ม
+        support = float(lows.nsmallest(5).mean())
+        resistance = float(highs.nlargest(5).mean())
+        # ปรับให้ support < ราคาปัจจุบัน < resistance ถ้าเพี้ยน
+        last = float(df["Close"].iloc[-1])
+        if support > last:
+            support = float(lows.min())
+        if resistance < last:
+            resistance = float(highs.max())
+        return support, resistance
     except Exception:
+        last = float(df["Close"].iloc[-1]) if len(df) else 0
+        return last*0.99, last*1.01
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_data(ticker, timeframe, period):
+    df = yf.download(ticker, interval=timeframe, period=period, progress=False, auto_adjust=False)
+    if df is None or len(df)==0:
         return pd.DataFrame()
-
-def compute_indicators(df):
-    df = df.copy()
-    df["SMA20"] = df["Close"].rolling(20).mean()
-    df["SMA50"] = df["Close"].rolling(50).mean()
-    df["SMA200"] = df["Close"].rolling(200).mean()
-    delta = df["Close"].diff()
-    gain = delta.where(delta > 0, 0).rolling(14).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
-    rs = gain / (loss + 1e-9)
-    df["RSI"] = 100 - (100 / (1 + rs))
-    ema12 = df["Close"].ewm(span=12, adjust=False).mean()
-    ema26 = df["Close"].ewm(span=26, adjust=False).mean()
-    df["MACD"] = ema12 - ema26
-    df["Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
-    df["Hist"] = df["MACD"] - df["Signal"]
-    tr1 = df["High"] - df["Low"]
-    tr2 = (df["High"] - df["Close"].shift(1)).abs()
-    tr3 = (df["Low"] - df["Close"].shift(1)).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    df["ATR"] = tr.rolling(14).mean()
-    std20 = df["Close"].rolling(20).std()
-    df["BB_Upper"] = df["SMA20"] + 2 * std20
-    df["BB_Lower"] = df["SMA20"] - 2 * std20
+    # yfinance บางเวอร์ชันคืน MultiIndex columns
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = df.reset_index()
+    # หาชื่อคอลัมน์เวลา
+    time_col = "Datetime" if "Datetime" in df.columns else "Date" if "Date" in df.columns else df.columns[0]
+    df = df.rename(columns={time_col: "Time"})
     return df
 
-def find_sr(df, price):
-    levels = []
-    try:
-        window = 10
-        highs = []
-        lows = []
-        for i in range(window, len(df) - window):
-            h = df["High"].iloc[i]
-            if h == df["High"].iloc[i-window:i+window+1].max():
-                highs.append(float(h))
-            l = df["Low"].iloc[i]
-            if l == df["Low"].iloc[i-window:i+window+1].min():
-                lows.append(float(l))
-        def group_and_count(vals):
-            vals = sorted(vals)
-            grouped = []
-            for v in vals:
-                found = False
-                for g in grouped:
-                    if abs(v - g["price"]) / (g["price"] + 1e-9) < 0.005:
-                        g["count"] += 1
-                        found = True
-                        break
-                if not found:
-                    grouped.append({"price": v, "count": 1})
-            return sorted(grouped, key=lambda x: x["count"], reverse=True)
-        res = [g for g in group_and_count(highs) if g["price"] > price][:3]
-        sup = [g for g in group_and_count(lows) if g["price"] < price][:3]
-        res = sorted(res, key=lambda x: x["price"])
-        sup = sorted(sup, key=lambda x: x["price"], reverse=True)
-        for g in res:
-            levels.append({"type": "Res", "price": g["price"], "count": g["count"]})
-        for g in sup:
-            levels.append({"type": "Sup", "price": g["price"], "count": g["count"]})
-    except Exception:
-        pass
-    return levels
+# ---------- SIDEBAR - เมนูซ้าย (ทุกตัวมี key + on_change=save_all) ----------
+with st.sidebar:
+    st.markdown("### ⚙️ เมนู - ล็อคค่าล่าสุดอัตโนมัติ")
+    st.caption("เปลี่ยนค่าอะไร แอพจะจำทันที เปิดใหม่จะกลับมาเป็นค่าล่าสุด ไม่ต้องตั้งใหม่")
 
-# ---------- Sidebar ตั้งค่า ----------
-st.sidebar.title("⚙️ ตั้งค่า")
-asset_type = st.sidebar.selectbox("สินทรัพย์", ["ทองคำ (Gold)", "คริปโต (Crypto)"], key="asset_type")
-if asset_type == "ทองคำ (Gold)":
-    gold_ticker = st.sidebar.selectbox("สัญลักษณ์ทอง", ["GC=F", "GLD", "IAU", "GOLD"], key="gold_ticker")
-    active_ticker = gold_ticker
-else:
-    all_coins = []
-    for c in DEFAULT_COINS + list(st.session_state.get("custom_coins", [])):
-        if c not in all_coins:
-            all_coins.append(c)
-    if st.session_state.get("crypto_ticker") not in all_coins:
-        all_coins.append(st.session_state.get("crypto_ticker"))
-    crypto_ticker = st.sidebar.selectbox("เหรียญ", all_coins, key="crypto_ticker")
-    active_ticker = crypto_ticker
-    new_coin = st.sidebar.text_input("เพิ่มเหรียญใหม่ เช่น DOGE หรือ PEPE", key="new_coin_input")
-    if st.sidebar.button("➕ เพิ่มเหรียญ", key="add_coin_btn"):
-        if new_coin.strip() != "":
-            nc = new_coin.strip().upper()
-            if "-" not in nc:
-                nc = nc + "-USD"
-            if nc not in st.session_state["custom_coins"] and nc not in DEFAULT_COINS:
-                st.session_state["custom_coins"].append(nc)
-            st.session_state["crypto_ticker"] = nc
-            st.session_state["pending_coin"] = nc
-            save_settings()
-            st.rerun()
+    st.selectbox("ประเภทสินทรัพย์", ["Gold (ทอง)", "Crypto"], key="asset_type", on_change=save_all)
 
-interval = st.sidebar.selectbox("Timeframe", ["1m", "5m", "15m", "1h", "4h", "1d"], key="timeframe")
-mode = st.sidebar.selectbox("โหมด", ["Scalping", "Day Trade", "Swing"], key="mode")
-capital = st.sidebar.number_input("ทุน (THB)", min_value=1000, step=1000, key="capital")
-tp_mult = st.sidebar.number_input("TP x ATR", step=0.1, key="tp_mult")
-sl_mult = st.sidebar.number_input("SL x ATR", step=0.1, key="sl_mult")
-chart_type = st.sidebar.selectbox("ชนิดกราฟ", ["Candlestick", "Line", "OHLC"], key="chart_type")
-show_sma = st.sidebar.checkbox("แสดง SMA 20 / 50 / 200", key="show_sma")
-show_boll = st.sidebar.checkbox("แสดง Bollinger", key="show_boll")
-show_sr = st.sidebar.checkbox("แสดง แนวรับ-แนวต้าน", key="show_sr")
-panels = st.sidebar.multiselect("แผงล่าง", ["RSI", "MACD"], key="panels")
-show_thb = st.sidebar.checkbox("แสดงราคา THB", key="show_thb")
-st.sidebar.markdown("---")
-st.sidebar.markdown("🔔 แจ้งเตือนแนวรับ-แนวต้าน")
-alert_enabled = st.sidebar.checkbox("เปิดแจ้งเตือน", key="alert_enabled")
-alert_tolerance = st.sidebar.slider("ความใกล้เส้น (%)", 0.1, 2.0, step=0.1, key="alert_tolerance")
-alert_cooldown = st.sidebar.number_input("พักแจ้งเตือน (นาที)", min_value=1, step=1, key="alert_cooldown")
-st.sidebar.markdown("---")
-st.sidebar.markdown("🇹🇭 ทองไทย 96.5%")
-arr_manual = st.sidebar.number_input("ราคาทอง ARR ต่อบาท ใส่เอง ถ้าดึงอัตโนมัติไม่ได้ (0 = อัตโนมัติ)", min_value=0, step=100, key="arr_manual")
-if st.sidebar.button("🔄 รีเฟรชข้อมูล", key="refresh_btn"):
-    st.cache_data.clear()
-    st.rerun()
+    if st.session_state["asset_type"] == "Gold (ทอง)":
+        st.selectbox("Ticker ทอง", ["GC=F", "SI=F", "XAUUSD=X"], key="ticker_gold", on_change=save_all)
+        active_ticker = st.session_state["ticker_gold"]
+    else:
+        coins = get_coin_list()
+        # ถ้าค่าที่จำไว้ไม่อยู่ในลิสต์ ให้เพิ่มเข้าไป จะได้ไม่เด้งกลับไป BTC
+        cur = st.session_state.get("selected_coin", "BTC-USD")
+        if cur not in coins:
+            coins = coins + [cur]
+            st.session_state["custom_coins"] = ",".join(coins)
+            save_all()
+        # ใช้ index จากค่าที่จำไว้
+        try:
+            idx = coins.index(cur)
+        except:
+            idx = 0
+        st.selectbox("เลือกเหรียญ", coins, index=idx, key="selected_coin", on_change=save_all)
+        active_ticker = st.session_state["selected_coin"]
 
-# ---------- ดึงข้อมูล ----------
-usd_thb = get_usd_thb()
-arr_auto = get_arr_price()
-df_raw = fetch_data(active_ticker, interval)
+        # เพิ่มเหรียญใหม่ -> เพิ่มแล้วเลือกเหรียญนั้นทันที ไม่เด้งกลับ
+        st.markdown("**➕ เพิ่มเหรียญใหม่**")
+        new_coin = st.text_input("พิมพ์เช่น PEPE-USD แล้วกดเพิ่ม", key="new_coin_input")
+        if st.button("เพิ่มเหรียญ", use_container_width=True):
+            nc = (new_coin or "").strip().upper()
+            if nc:
+                if not nc.endswith("-USD"):
+                    nc = nc + "-USD"
+                lst = get_coin_list()
+                if nc not in lst:
+                    lst.append(nc)
+                st.session_state["custom_coins"] = ",".join(lst)
+                st.session_state["selected_coin"] = nc  # ล็อคเหรียญใหม่ทันที
+                save_all()
+                st.rerun()
+            else:
+                st.warning("พิมพ์ชื่อเหรียญก่อนครับ")
 
+    st.divider()
+    st.markdown("**⏱ Timeframe**")
+    st.selectbox("Timeframe", ["1m","5m","15m","30m","1h","4h","1d"], key="timeframe", on_change=save_all)
+    st.selectbox("ช่วงข้อมูล (Period)", ["1d","5d","1mo","3mo","6mo","1y"], key="period", on_change=save_all)
+
+    st.divider()
+    st.markdown("**💰 เงินทุน & แผนเทรด**")
+    st.number_input("เงินทุน (THB)", min_value=1000.0, step=1000.0, key="capital", on_change=save_all, format="%.0f")
+    st.number_input("TP x ATR", min_value=0.5, max_value=10.0, step=0.10, key="tp_mult", on_change=save_all)
+    st.number_input("SL x ATR", min_value=0.3, max_value=5.0, step=0.10, key="sl_mult", on_change=save_all)
+    st.checkbox("ใช้ Entry / TP / SL เอง (ไม่ใช้ AI คำนวณ)", key="use_manual_plan", on_change=save_all)
+    if st.session_state["use_manual_plan"]:
+        st.number_input("Entry เอง", key="manual_entry", on_change=save_all)
+        st.number_input("TP เอง", key="manual_tp", on_change=save_all)
+        st.number_input("SL เอง", key="manual_sl", on_change=save_all)
+
+    st.divider()
+    st.markdown("**📊 กราฟ & การแสดงผล**")
+    st.selectbox("ชนิดกราฟ", ["Candlestick","Line","OHLC"], key="chart_type", on_change=save_all)
+    st.checkbox("แสดง Support / Resistance", key="show_sr", on_change=save_all)
+    st.checkbox("แสดง EMA 20 / 50", key="show_ema", on_change=save_all)
+    st.checkbox("แสดงราคา THB", key="show_thb", on_change=save_all)
+    st.checkbox("แสดงทองไทย 96.5%", key="show_arr", on_change=save_all)
+    st.checkbox("แสดงตารางข้อมูล", key="show_table", on_change=save_all)
+    st.number_input("S/R Lookback (แท่ง)", min_value=20, max_value=500, step=10, key="sr_lookback", on_change=save_all)
+
+    st.divider()
+    st.markdown("**🔔 แจ้งเตือน & ราคา ARR**")
+    st.checkbox("เปิดแจ้งเตือนใกล้ S/R", key="alert_on", on_change=save_all)
+    st.number_input("ราคาทอง ARR ต่อบาท (ใส่เอง = ใช้ราคานี้)", key="arr_price", on_change=save_all)
+
+    if st.button("🔄 รีเฟรชข้อมูล", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+    st.caption("💡 เคล็ดลับ: หลังจากเลือกค่าที่ชอบแล้ว ให้กด Bookmark / คัดลอกลิงก์หน้านี้เก็บไว้ เปิดครั้งหน้าจากลิงก์นั้น ค่าจะล็อค 100% แม้กด Reboot บน Cloud")
+
+# ---------- MAIN ----------
 st.title("📈 Gold & Crypto AI Trade Analyzer")
-if df_raw.empty:
-    st.error("ดึงข้อมูลไม่ได้ ลองเปลี่ยน Timeframe หรือเช็คอินเทอร์เน็ต แล้วกดรีเฟรช")
+st.caption(f"เปิดครั้งนี้จำค่าล่าสุดจากครั้งก่อนแล้ว | {st.session_state['asset_type']} • {active_ticker} • {st.session_state['timeframe']} • อัปเดต {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+
+# ดึงข้อมูล
+with st.spinner("กำลังดึงข้อมูล..."):
+    df = fetch_data(active_ticker, st.session_state["timeframe"], st.session_state["period"])
+    # ดึง USDTHB
+    try:
+        thb_df = yf.download("USDTHB=X", period="1d", interval="1m", progress=False, auto_adjust=False)
+        if isinstance(thb_df.columns, pd.MultiIndex):
+            thb_df.columns = thb_df.columns.get_level_values(0)
+        usdthb = float(thb_df["Close"].iloc[-1]) if len(thb_df)>0 else 34.0
+    except:
+        usdthb = 34.0
+
+if df.empty:
+    st.error(f"ดึงข้อมูล {active_ticker} ไม่ได้ ลองกดรีเฟรช หรือเปลี่ยน Timeframe")
     st.stop()
 
-df = compute_indicators(df_raw)
-last = df.iloc[-1]
-price = float(last["Close"])
-atr = float(last["ATR"]) if not pd.isna(last["ATR"]) else 0.0
-rsi_val = float(last["RSI"]) if not pd.isna(last["RSI"]) else 50.0
-macd_val = float(last["MACD"]) if not pd.isna(last["MACD"]) else 0.0
-sig_val = float(last["Signal"]) if not pd.isna(last["Signal"]) else 0.0
+# คำนวณ Indicator
+df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
+df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
+# ATR 14
+df["TR"] = np.maximum(df["High"]-df["Low"], np.maximum(abs(df["High"]-df["Close"].shift(1)), abs(df["Low"]-df["Close"].shift(1))))
+df["ATR"] = df["TR"].rolling(14).mean()
+df["RSI"] = 100 - (100/(1 + df["Close"].diff().clip(lower=0).rolling(14).mean() / df["Close"].diff().clip(upper=0).abs().rolling(14).mean().replace(0, np.nan)))
+df = df.fillna(method="bfill").fillna(method="ffill")
 
-thai_gold_per_baht = 0.0
-if asset_type == "ทองคำ (Gold)":
-    thai_gold_per_baht = (price * usd_thb / 31.1035) * 15.244 * 0.965
-    if arr_manual and arr_manual > 0:
-        thai_gold_per_baht = float(arr_manual)
-    elif arr_auto:
-        thai_gold_per_baht = float(arr_auto)
+last = float(df["Close"].iloc[-1])
+atr = float(df["ATR"].iloc[-1]) if not pd.isna(df["ATR"].iloc[-1]) else last*0.005
+support, resistance = calc_sr(df, int(st.session_state["sr_lookback"]))
+ema20 = float(df["EMA20"].iloc[-1])
+ema50 = float(df["EMA50"].iloc[-1])
+rsi = float(df["RSI"].iloc[-1]) if not pd.isna(df["RSI"].iloc[-1]) else 50
 
-sr_levels = find_sr(df, price)
-
-score = 0
-if price > last["SMA20"]:
-    score += 1
+# AI Plan
+if st.session_state["use_manual_plan"] and st.session_state["manual_entry"]>0:
+    entry = float(st.session_state["manual_entry"])
+    tp = float(st.session_state["manual_tp"]) if st.session_state["manual_tp"]>0 else entry + atr*st.session_state["tp_mult"]
+    sl = float(st.session_state["manual_sl"]) if st.session_state["manual_sl"]>0 else entry - atr*st.session_state["sl_mult"]
+    direction = "BUY (Manual)" if tp>entry else "SELL (Manual)"
 else:
-    score -= 1
-if not pd.isna(last["SMA50"]):
-    if price > last["SMA50"]:
-        score += 1
+    # กติกาง่าย: อยู่เหนือ EMA + RSI ไม่ overbought = BUY, ต่ำกว่า = SELL
+    if last > ema20 and last > ema50 and rsi < 70:
+        direction = "BUY"
+        entry = last
+        tp = entry + atr*float(st.session_state["tp_mult"])
+        sl = entry - atr*float(st.session_state["sl_mult"])
+    elif last < ema20 and last < ema50 and rsi > 30:
+        direction = "SELL"
+        entry = last
+        tp = entry - atr*float(st.session_state["tp_mult"])
+        sl = entry + atr*float(st.session_state["sl_mult"])
     else:
-        score -= 1
-if rsi_val > 50:
-    score += 1
-else:
-    score -= 1
-if macd_val > sig_val:
-    score += 1
-else:
-    score -= 1
+        direction = "WAIT"
+        entry = last
+        tp = entry + atr*float(st.session_state["tp_mult"])
+        sl = entry - atr*float(st.session_state["sl_mult"])
 
-if score >= 2:
-    ai_side = "BUY"
-    ai_entry = price
-    ai_tp = price + tp_mult * atr
-    ai_sl = price - sl_mult * atr
-elif score <= -2:
-    ai_side = "SELL"
-    ai_entry = price
-    ai_tp = price - tp_mult * atr
-    ai_sl = price + sl_mult * atr
-else:
-    ai_side = "WAIT"
-    ai_entry = price
-    ai_tp = price + tp_mult * atr
-    ai_sl = price - sl_mult * atr
+rr = abs(tp-entry)/abs(entry-sl) if entry!=sl else 0
+# ราคา THB / ทองไทย
+price_thb = last * usdthb if st.session_state["asset_type"]=="Gold (ทอง)" else last*usdthb
+# ทองไทย 96.5%: ถ้าใส่ ARR เอง ใช้ค่านั้นเป็นตัวโชว์หลัก ถ้าไม่ใส่ คำนวณจาก GC=F
+# สูตรประมาณ: (GC USD/oz * USDTHB / 31.1035) * 0.965 + ค่ากำเหน็จประมาณ
+gold_thai_calc = (last * usdthb / 31.1035) * 0.965 if st.session_state["asset_type"]=="Gold (ทอง)" else 0
+gold_thai_show = float(st.session_state["arr_price"]) if st.session_state["arr_price"]>0 else gold_thai_calc
 
-ai_key = f"{active_ticker}_{interval}"
-if st.session_state.get("last_ai_key") != ai_key or st.session_state.get("entry_input", 0) == 0:
-    st.session_state["entry_input"] = float(ai_entry)
-    st.session_state["tp_input"] = float(ai_tp)
-    st.session_state["sl_input"] = float(ai_sl)
-    st.session_state["last_ai_key"] = ai_key
+# ---------- LAYOUT ----------
+col_left, col_right = st.columns([1, 2.2])
 
-c1, c2, c3, c4 = st.columns(4)
-with c1:
-    st.metric(f"{active_ticker} | {interval}", f"{price:,.2f} USD")
-with c2:
-    if show_thb:
-        st.metric("ราคา THB", f"{price * usd_thb:,.2f} ฿")
+with col_left:
+    st.markdown("### 🤖 AI แผนเทรด (ซ้าย)")
+    color = "#16a34a" if "BUY" in direction else "#dc2626" if "SELL" in direction else "#eab308"
+    st.markdown(f"<div style='background:{color};color:white;padding:12px;border-radius:10px;text-align:center;font-size:22px;font-weight:700'>{direction}</div>", unsafe_allow_html=True)
+    st.metric("Entry", f"{entry:,.2f}")
+    st.metric("TP", f"{tp:,.2f}")
+    st.metric("SL", f"{sl:,.2f}")
+    st.metric("R:R", f"1 : {rr:.2f}")
+    st.metric("ATR", f"{atr:,.2f}")
+    st.metric("RSI", f"{rsi:.1f}")
+    st.metric("Support", f"{support:,.2f}")
+    st.metric("Resistance", f"{resistance:,.2f}")
+    st.markdown(f"**ทุน:** {float(st.session_state['capital']):,.0f} THB")
+    st.markdown(f"**TP x ATR:** {st.session_state['tp_mult']} | **SL x ATR:** {st.session_state['sl_mult']}")
+    if st.session_state["alert_on"]:
+        dist_s = abs(last-support)/atr
+        dist_r = abs(resistance-last)/atr
+        if dist_s < 0.5:
+            st.warning("⚠️ ราคาใกล้ Support แล้ว!")
+        if dist_r < 0.5:
+            st.warning("⚠️ ราคาใกล้ Resistance แล้ว!")
+
+with col_right:
+    st.markdown(f"### กราฟ {active_ticker} • {st.session_state['timeframe']} • {len(df)} แท่ง")
+    # แถบบน
+    c1,c2,c3 = st.columns(3)
+    c1.metric(f"{active_ticker} (USD)", f"{last:,.2f}")
+    if st.session_state["show_thb"]:
+        c2.metric("ราคา THB", f"{price_thb:,.2f} ฿")
+    if st.session_state["show_arr"] and st.session_state["asset_type"]=="Gold (ทอง)":
+        c3.metric("ทองไทย 96.5% (ARR/คำนวณ)", f"{gold_thai_show:,.2f} ฿")
+        st.caption(f"USDTHB = {usdthb:.2f} | ทองคำนวณจาก GC=F = {gold_thai_calc:,.2f} ฿ | ถ้าใส่ ARR เองจะโชว์ราคาที่ใส่")
+    elif st.session_state["asset_type"]!="Gold (ทอง)":
+        c3.metric("USDTHB", f"{usdthb:.2f}")
+
+    # กราฟ
+    fig = go.Figure()
+    ct = st.session_state["chart_type"]
+    if ct == "Candlestick":
+        fig.add_trace(go.Candlestick(x=df["Time"], open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"], name="Price"))
+    elif ct == "Line":
+        fig.add_trace(go.Scatter(x=df["Time"], y=df["Close"], mode="lines", name="Close"))
     else:
-        st.metric("USD/THB", f"{usd_thb:,.2f}")
-with c3:
-    if asset_type == "ทองคำ (Gold)":
-        st.metric("ทองไทย 96.5% / บาท", f"{thai_gold_per_baht:,.2f} ฿")
-    else:
-        st.metric("RSI (14)", f"{rsi_val:.1f}")
-with c4:
-    st.metric("ATR", f"{atr:.2f}")
-    st.caption(f"ข้อมูลทั้งหมด {len(df)} แท่ง | อัปเดต {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        fig.add_trace(go.Ohlc(x=df["Time"], open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"], name="OHLC"))
+    if st.session_state["show_ema"]:
+        fig.add_trace(go.Scatter(x=df["Time"], y=df["EMA20"], mode="lines", name="EMA20", line=dict(width=1)))
+        fig.add_trace(go.Scatter(x=df["Time"], y=df["EMA50"], mode="lines", name="EMA50", line=dict(width=1)))
+    if st.session_state["show_sr"]:
+        fig.add_hline(y=support, line_dash="dash", line_color="green", annotation_text=f"Support {support:,.2f}")
+        fig.add_hline(y=resistance, line_dash="dash", line_color="red", annotation_text=f"Resistance {resistance:,.2f}")
+        fig.add_hline(y=entry, line_color="blue", annotation_text=f"Entry {entry:,.2f}")
+        fig.add_hline(y=tp, line_color="green", annotation_text=f"TP {tp:,.2f}")
+        fig.add_hline(y=sl, line_color="red", annotation_text=f"SL {sl:,.2f}")
+    fig.update_layout(height=520, xaxis_rangeslider_visible=True, margin=dict(l=10,r=10,t=10,b=10), dragmode="zoom")
+    st.plotly_chart(fig, use_container_width=True)
 
-alert_msgs = []
-if alert_enabled and sr_levels:
-    now_ts = time.time()
-    cooldown_sec = int(alert_cooldown) * 60
-    for lv in sr_levels:
-        diff_pct = abs(price - lv["price"]) / (lv["price"] + 1e-9) * 100
-        if diff_pct <= float(alert_tolerance):
-            msg = f"ราคา {price:,.2f} ใกล้ {lv['type']} {lv['price']:,.2f} ({lv['count']}x) ห่าง {diff_pct:.2f}%"
-            alert_msgs.append(msg)
-            if now_ts - st.session_state.get("last_alert_time", 0) > cooldown_sec:
-                st.toast(f"🔔 {msg}")
-                st.session_state["last_alert_time"] = now_ts
-    if alert_msgs:
-        for m in alert_msgs:
-            st.warning(f"🔔 {m}")
+    if st.session_state["show_table"]:
+        st.markdown("#### ตารางข้อมูล (ล่าสุด 1000 แถว)")
+        show = df.tail(1000).copy()
+        # จัดให้อ่านง่าย: เวลา + OHLC + EMA + RSI
+        cols = [c for c in ["Time","Open","High","Low","Close","EMA20","EMA50","ATR","RSI"] if c in show.columns]
+        st.dataframe(show[cols].sort_values("Time", ascending=False), use_container_width=True, height=320)
 
-col_ai, col_chart = st.columns([1, 2.1])
-
-with col_ai:
-    st.markdown("### 🤖 AI แผนเทรด")
-    color = "green" if ai_side == "BUY" else "red" if ai_side == "SELL" else "gray"
-    st.markdown(f"**สัญญาณ:** :{color}[{ai_side}]  | คะแนน {score} / 4 | โหมด {mode}")
-    st.markdown(f"RSI {rsi_val:.1f} | MACD {macd_val:.2f} | Signal {sig_val:.2f}")
-    entry_val = st.number_input("Entry (แก้ไขได้)", key="entry_input", format="%.2f")
-    tp_val = st.number_input("TP (แก้ไขได้)", key="tp_input", format="%.2f")
-    sl_val = st.number_input("SL (แก้ไขได้)", key="sl_input", format="%.2f")
-    if ai_side == "BUY":
-        if not (sl_val < entry_val < tp_val):
-            st.warning("สำหรับ BUY ต้องเป็น SL < Entry < TP")
-    elif ai_side == "SELL":
-        if not (tp_val < entry_val < sl_val):
-            st.warning("สำหรับ SELL ต้องเป็น TP < Entry < SL")
-    risk_per_unit = abs(entry_val - sl_val) if entry_val != 0 else 0
-    reward_per_unit = abs(tp_val - entry_val) if entry_val != 0 else 0
-    rr = (reward_per_unit / risk_per_unit) if risk_per_unit > 0 else 0
-    risk_amount = capital * 0.02
-    qty = (risk_amount / (risk_per_unit * usd_thb)) if risk_per_unit > 0 and usd_thb > 0 else 0
-    st.markdown(f"**R:R = 1 : {rr:.2f}** | เสี่ยง 2% = {risk_amount:,.0f} ฿")
-    st.markdown(f"**ขนาดที่แนะนำ:** {qty:.4f} หน่วย")
-    st.markdown(f"กำไรถ้าถึง TP: {reward_per_unit * qty * usd_thb:,.0f} ฿ | ขาดทุนถ้าโดน SL: -{risk_amount:,.0f} ฿")
-    if asset_type == "ทองคำ (Gold)":
-        st.markdown(f"ทองไทย 96.5% : {thai_gold_per_baht:,.2f} ฿ / บาท")
-        st.caption("ราคาทองไทยคำนวณจาก GC=F x USDTHB ถ้าใส่ ARR เองจะใช้ราคาที่ใส่")
-    st.markdown("---")
-    st.markdown("**แนวรับ-แนวต้านล่าสุด**")
-    for lv in sr_levels:
-        st.write(f"{lv['type']} {lv['price']:,.2f} ({lv['count']}x)")
-
-with col_chart:
-    z1, z2 = st.columns([1, 2])
-    with z1:
-        zoom_choice = st.selectbox("🔍 ซูมดูกราฟ", ["ดูทั้งหมด", "200 แท่งล่าสุด", "100 แท่งล่าสุด", "50 แท่งล่าสุด"], key="zoom_window_select")
-    zoom_map = {"ดูทั้งหมด": len(df), "200 แท่งล่าสุด": 200, "100 แท่งล่าสุด": 100, "50 แท่งล่าสุด": 50}
-    zoom_n = min(zoom_map[zoom_choice], len(df))
-    scroll_pos = len(df) - zoom_n
-    if zoom_n < len(df):
-        if "chart_scroll" in st.session_state and st.session_state["chart_scroll"] > len(df) - zoom_n:
-            st.session_state["chart_scroll"] = len(df) - zoom_n
-        with z2:
-            scroll_pos = st.slider("⬅️ เลื่อนซ้าย-ขวา ➡️", 0, len(df) - zoom_n, len(df) - zoom_n, key="chart_scroll")
-    x_start = df.index[scroll_pos]
-    x_end = df.index[min(scroll_pos + zoom_n - 1, len(df) - 1)]
-
-    with st.container(border=True):
-        st.markdown(f"### กราฟ {active_ticker} • {interval} • {len(df)} แท่ง")
-        active_panels = [p for p in panels if p in ["RSI", "MACD"]]
-        n_rows = 1 + len(active_panels)
-        row_heights = [0.6] + [0.2] * len(active_panels)
-        titles = [f"{active_ticker} | {interval}"]
-        if "RSI" in active_panels:
-            titles.append("RSI (14)")
-        if "MACD" in active_panels:
-            titles.append("MACD (12, 26, 9)")
-        fig = make_subplots(rows=n_rows, cols=1, shared_xaxes=True, vertical_spacing=0.05, row_heights=row_heights, subplot_titles=titles)
-        if chart_type == "Candlestick":
-            fig.add_trace(go.Candlestick(x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"], name="Candlestick"), row=1, col=1)
-        elif chart_type == "OHLC":
-            fig.add_trace(go.Ohlc(x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"], name="OHLC"), row=1, col=1)
-        else:
-            fig.add_trace(go.Scatter(x=df.index, y=df["Close"], mode="lines", name="Line", line=dict(color="#2563eb", width=2)), row=1, col=1)
-        if show_sma:
-            fig.add_trace(go.Scatter(x=df.index, y=df["SMA20"], mode="lines", name="SMA 20", line=dict(color="orange", width=1)), row=1, col=1)
-            fig.add_trace(go.Scatter(x=df.index, y=df["SMA50"], mode="lines", name="SMA 50", line=dict(color="purple", width=1)), row=1, col=1)
-            fig.add_trace(go.Scatter(x=df.index, y=df["SMA200"], mode="lines", name="SMA 200", line=dict(color="blue", width=1)), row=1, col=1)
-        if show_boll:
-            fig.add_trace(go.Scatter(x=df.index, y=df["BB_Upper"], mode="lines", name="BB Upper", line=dict(color="gray", dash="dot")), row=1, col=1)
-            fig.add_trace(go.Scatter(x=df.index, y=df["BB_Lower"], mode="lines", name="BB Lower", line=dict(color="gray", dash="dot")), row=1, col=1)
-        fig.add_hline(y=float(entry_val), line_dash="solid", line_color="black", annotation_text=f"Entry {entry_val:,.2f}", row=1, col=1)
-        fig.add_hline(y=float(tp_val), line_dash="dash", line_color="green", annotation_text=f"TP {tp_val:,.2f}", row=1, col=1)
-        fig.add_hline(y=float(sl_val), line_dash="dash", line_color="red", annotation_text=f"SL {sl_val:,.2f}", row=1, col=1)
-        if show_sr:
-            for lv in sr_levels:
-                col = "red" if lv["type"] == "Res" else "green"
-                dash = "dash" if lv["type"] == "Res" else "dot"
-                fig.add_hline(y=lv["price"], line_dash=dash, line_color=col, annotation_text=f"{lv['type']} {lv['price']:,.2f} ({lv['count']}x)", row=1, col=1)
-        r = 2
-        if "RSI" in active_panels:
-            fig.add_trace(go.Scatter(x=df.index, y=df["RSI"], mode="lines", name="RSI", line=dict(color="orange")), row=r, col=1)
-            fig.add_hline(y=70, line_dash="dash", line_color="red", row=r, col=1)
-            fig.add_hline(y=30, line_dash="dash", line_color="green", row=r, col=1)
-            r += 1
-        if "MACD" in active_panels:
-            fig.add_trace(go.Scatter(x=df.index, y=df["MACD"], mode="lines", name="MACD", line=dict(color="blue")), row=r, col=1)
-            fig.add_trace(go.Scatter(x=df.index, y=df["Signal"], mode="lines", name="Signal", line=dict(color="red", dash="dash")), row=r, col=1)
-            fig.add_trace(go.Bar(x=df.index, y=df["Hist"], name="Hist", marker_color="green"), row=r, col=1)
-            r += 1
-        fig.update_layout(height=520 + (len(active_panels) * 130), hovermode="x unified", dragmode="zoom", legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
-        fig.update_xaxes(
-            range=[x_start, x_end],
-            rangeslider=dict(visible=True, thickness=0.08),
-            rangeselector=dict(
-                buttons=[
-                    dict(count=1, label="1D", step="day", stepmode="backward"),
-                    dict(count=5, label="5D", step="day", stepmode="backward"),
-                    dict(count=1, label="1M", step="month", stepmode="backward"),
-                    dict(step="all", label="ทั้งหมด"),
-                ]
-            ),
-            type="date",
-        )
-        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": True, "scrollZoom": True, "displaylogo": False, "modeBarButtonsToRemove": ["lasso2d", "select2d"]})
-        st.caption("วิธีใช้: ลากแถบบาร์ด้านล่างเพื่อเลื่อนซ้าย-ขวา / หมุนล้อเมาส์บนกราฟเพื่อซูม / ลากคลุมกราฟเพื่อซูม / ดับเบิ้ลคลิกที่กราฟเพื่อรีเซ็ตซูม")
-
-tab1, tab2, tab3, tab4 = st.tabs(["📊 สรุป AI", "🎯 แนวรับ-แนวต้าน", "🔔 แจ้งเตือน", "⚙️ ตั้งค่าที่บันทึกไว้"])
-with tab1:
-    st.markdown(f"**สัญญาณ {ai_side}** | Entry {entry_val:,.2f} | TP {tp_val:,.2f} | SL {sl_val:,.2f} | R:R 1:{rr:.2f}")
-    st.markdown(f"เหตุผล: ราคา {'อยู่เหนือ' if price > last['SMA20'] else 'อยู่ต่ำกว่า'} SMA20, RSI {rsi_val:.1f}, MACD {'เหนือ' if macd_val > sig_val else 'ต่ำกว่า'} Signal, ATR {atr:.2f}")
-    st.dataframe(df.tail(100)[["Close", "SMA20", "SMA50", "RSI", "MACD", "Signal", "ATR"]].sort_index(ascending=False), use_container_width=True)
-with tab2:
-    if sr_levels:
-        sr_df = pd.DataFrame(sr_levels)
-        sr_df["ห่างจากราคาปัจจุบัน (%)"] = (price - sr_df["price"]).abs() / sr_df["price"] * 100
-        st.dataframe(sr_df, use_container_width=True)
-    else:
-        st.info("ยังหาแนวรับแนวต้านไม่เจอ รอข้อมูลเพิ่ม")
-with tab3:
-    if alert_msgs:
-        for m in alert_msgs:
-            st.warning(m)
-    else:
-        st.success("ตอนนี้ราคาไม่ใกล้แนวรับแนวต้านตามค่าที่ตั้งไว้")
-    st.markdown(f"ตั้งค่า: เปิดแจ้งเตือน = {alert_enabled} | ความใกล้ = {alert_tolerance}% | พัก = {alert_cooldown} นาที")
-with tab4:
-    st.markdown("ค่าที่จะถูกจำไว้ทุกครั้งที่เปิดแอปใหม่")
-    st.json({"asset": asset_type, "ticker": active_ticker, "timeframe": interval, "mode": mode, "capital": capital, "tp_mult": tp_mult, "sl_mult": sl_mult, "chart_type": chart_type, "panels": panels, "custom_coins": st.session_state.get("custom_coins", [])})
-
-save_settings()
-st.caption("Gold & Crypto AI Trade Analyzer - ข้อมูลจาก 【entity-Yahoo Finance¦canonical_name=Yahoo】, ราคาทองไทยอ้างอิง ARR / คำนวณจาก GC=F x USDTHB - ไม่ใช่คำแนะนำการลงทุน")
+st.caption("⚠️ ข้อมูลจาก Yahoo Finance ดีเลย์ 1-5 นาที ไม่ใช่ tick-by-tick แบบโบรกเกอร์ ใช้ดูเทรนด์/แผนเทรด เช็คราคาสดในแอปเทรดก่อนกดซื้อขายจริง | ค่าเมนูซ้ายล็อคอัตโนมัติใน URL + settings.json เปิดใหม่ได้ค่าล่าสุดเสมอ")
