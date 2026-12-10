@@ -289,7 +289,7 @@ df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
 df["TR"] = np.maximum(df["High"]-df["Low"], np.maximum(abs(df["High"]-df["Close"].shift(1)), abs(df["Low"]-df["Close"].shift(1))))
 df["ATR"] = df["TR"].rolling(14).mean()
 df["RSI"] = 100 - (100/(1 + df["Close"].diff().clip(lower=0).rolling(14).mean() / df["Close"].diff().clip(upper=0).abs().rolling(14).mean().replace(0, np.nan)))
-df = df.fillna(method="bfill").fillna(method="ffill")
+df = df.bfill().ffill()  # แก้ pandas ใหม่: ห้ามใช้ fillna(method=...)
 
 last = float(df["Close"].iloc[-1])
 atr = float(df["ATR"].iloc[-1]) if not pd.isna(df["ATR"].iloc[-1]) else last*0.005
