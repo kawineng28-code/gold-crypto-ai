@@ -191,6 +191,36 @@ def get_binance_realtime(symbol_usd):
     except Exception:
         return None
 
+@st.cache_data(ttl=60, show_spinner=False)
+def get_aurora_price():
+    """ดึงราคาทองจริงจาก Aurora - https://www.aurora.co.th/price/gold_pricelist/ราคาทองวันนี้
+    ไม่ต้องตั้งเอง ราคาเดียวกับสมาคมค้าทองคำ อัพเดตทุกครั้งที่สมาคมประกาศ"""
+    try:
+        import urllib.request, re
+        url = "https://www.aurora.co.th/price/gold_pricelist/ราคาทองวันนี้"
+        req = urllib.request.Request(url, headers={"User-Agent":"Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            html = r.read().decode("utf-8", errors="ignore")
+        # หาราคาล่าสุด: รับซื้อคืน XX,XXX บาท / ขายออก XX,XXX บาท + เวลา ครั้งที่
+        # ตัวอย่าง: 01:10 น. (ครั้งที่ 2) ทองคำแท่ง รับซื้อคืน 59,900 บาท ขายออก 60,100 บาท
+        buy = sell = None
+        time_str = ""
+        m_time = re.search(r"(\d{2}:\d{2})\s*น\.\s*\(ครั้งที่\s*(\d+)\)", html)
+        if m_time:
+            time_str = f"{m_time.group(1)} น. ครั้งที่ {m_time.group(2)}"
+        # หาคู่แรก
+        m_buy = re.search(r"รับซื้อคืน\s*([0-9,]+\.?[0-9]*)\s*บาท", html)
+        m_sell = re.search(r"ขายออก\s*([0-9,]+\.?[0-9]*)\s*บาท", html)
+        if m_buy:
+            buy = float(m_buy.group(1).replace(",",""))
+        if m_sell:
+            sell = float(m_sell.group(1).replace(",",""))
+        if buy and sell:
+            return {"buy": buy, "sell": sell, "time": time_str, "ok": True}
+    except Exception as e:
+        pass
+    return {"buy": None, "sell": None, "time": "", "ok": False}
+
 @st.cache_data(ttl=15, show_spinner=False)
 def fetch_data(ticker, timeframe, period):
     df = yf.download(ticker, interval=timeframe, period=period, progress=False, auto_adjust=False)
@@ -279,7 +309,8 @@ with st.sidebar:
     st.divider()
     st.markdown("**🔔 แจ้งเตือน & ราคา ARR**")
     st.checkbox("เปิดแจ้งเตือนใกล้ S/R", key="alert_on", on_change=save_all)
-    st.number_input("ราคาทอง ARR ต่อบาท (ใส่เอง = ใช้ราคานี้)", key="arr_price", on_change=save_all)
+    st.info("💛 ราคาทองอ้างอิงจาก **Aurora** อัตโนมัติ ไม่ต้องตั้งเอง")
+    # arr_price เก็บไว้เป็นค่ากันพัง แต่ไม่ใช้แล้ว ใช้ Aurora แทน
 
     st.divider()
     st.markdown("**🤖 AI แจ้งเตือนกำไร 1,000+**")
@@ -311,6 +342,8 @@ with st.spinner("กำลังดึงข้อมูล..."):
     except:
         usdthb = 34.0
 
+# ดึงราคา Aurora ทุกครั้งที่โหลด (cache 60 วิ)
+aurora = get_aurora_price()
 if df.empty:
     st.error(f"ดึงข้อมูล {active_ticker} ไม่ได้ ลองกดรีเฟรช หรือเปลี่ยน Timeframe")
     st.stop()
@@ -368,7 +401,7 @@ price_thb = last * usdthb if st.session_state["asset_type"]=="Gold (ทอง)" 
 # ทองไทย 96.5%: ถ้าใส่ ARR เอง ใช้ค่านั้นเป็นตัวโชว์หลัก ถ้าไม่ใส่ คำนวณจาก GC=F
 # สูตรประมาณ: (GC USD/oz * USDTHB / 31.1035) * 0.965 + ค่ากำเหน็จประมาณ
 gold_thai_calc = (last * usdthb / 31.1035) * 0.965 if st.session_state["asset_type"]=="Gold (ทอง)" else 0
-gold_thai_show = float(st.session_state["arr_price"]) if st.session_state["arr_price"]>0 else gold_thai_calc
+gold_thai_show = float(aurora["sell"]) if aurora.get("ok") and aurora.get("sell") else gold_thai_calc  # ใช้ Aurora ขายออกเป็นหลัก ไม่ต้องตั้งเอง
 
 # --- AI คิดจุดซื้อ-ขาย กำไร 1000+ ---
 # ใช้ราคาเรียลไทม์ Binance สำหรับ Crypto ถ้าเปิดไว้
@@ -389,7 +422,7 @@ crypto_qty = float(st.session_state.get("crypto_qty", 1.0))
 if st.session_state["asset_type"] == "Gold (ทอง)":
     support_thai = (support * usdthb / 31.1035) * 0.965
     resistance_thai = (resistance * usdthb / 31.1035) * 0.965
-    current_thai = gold_thai_show if gold_thai_show>0 else gold_thai_calc
+    current_thai = gold_thai_show  # Aurora ขายออกจริง ไม่ต้องตั้งเอง
     # AI Buy = ใกล้ Support ที่สุด, AI Sell = Buy + กำไรเป้าหมาย / จำนวนบาท
     ai_buy_thai = support_thai
     ai_sell_thai = ai_buy_thai + (target_profit / max(gold_qty, 0.1))
@@ -465,8 +498,11 @@ with col_right:
     if st.session_state["show_thb"]:
         c2.metric("ราคา THB", f"{price_thb:,.2f} ฿")
     if st.session_state["show_arr"] and st.session_state["asset_type"]=="Gold (ทอง)":
-        c3.metric("ทองไทย 96.5% (ARR/คำนวณ)", f"{gold_thai_show:,.2f} ฿")
-        st.caption(f"USDTHB = {usdthb:.2f} | ทองคำนวณจาก GC=F = {gold_thai_calc:,.2f} ฿ | ถ้าใส่ ARR เองจะโชว์ราคาที่ใส่")
+        c3.metric("ทองไทย 96.5% Aurora ขายออก", f"{gold_thai_show:,.2f} ฿")
+        if aurora.get("ok"):
+            st.caption(f"💛 Aurora ล่าสุด {aurora.get('time','')} | รับซื้อคืน {aurora['buy']:,.0f} ฿ | ขายออก {aurora['sell']:,.0f} ฿ | ที่มา aurora.co.th - ตามประกาศสมาคมค้าทองคำ | USDTHB = {usdthb:.2f}")
+        else:
+            st.caption(f"USDTHB = {usdthb:.2f} | ทองคำนวณจาก GC=F = {gold_thai_calc:,.2f} ฿ | (ดึง Aurora ไม่ได้ชั่วคราว ใช้ราคาคำนวณแทน)")
     elif st.session_state["asset_type"]!="Gold (ทอง)":
         c3.metric("USDTHB", f"{usdthb:.2f}")
 
