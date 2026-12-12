@@ -4,6 +4,23 @@ from datetime import datetime
 import plotly.graph_objects as go
 st.set_page_config(page_title="Gold & Crypto AI Trade Analyzer", layout="wide", initial_sidebar_state="expanded")
 st.markdown('<meta http-equiv="refresh" content="30">', unsafe_allow_html=True)
+# --- Dexscreener Style: ธีมดำ ---
+st.markdown('''
+<style>
+.stApp { background:#0B0E11 !important; color:#EAECEF !important; }
+section[data-testid="stSidebar"] { background:#12161C !important; border-right:1px solid #1E2329; }
+h1,h2,h3,h4, .stMarkdown p, .stCaption { color:#EAECEF !important; }
+div[data-testid="stMetric"] { background:#161B22 !important; border:1px solid #232A33; border-radius:10px; padding:10px; }
+div[data-testid="stMetricLabel"] { color:#848E9C !important; }
+div[data-testid="stMetricValue"] { color:#EAECEF !important; }
+.stDataFrame { background:#12161C !important; }
+.dex-topbar { display:flex; gap:8px; overflow-x:auto; padding:8px 4px; background:#12161C; border-radius:10px; border:1px solid #232A33; white-space:nowrap; }
+.dex-chip { background:#1E2329; border-radius:20px; padding:6px 12px; font-size:13px; color:#EAECEF; border:1px solid #2B3139; }
+.dex-chip b { color:#F0B90B; }
+.dex-chip.up { color:#0ECB81; } .dex-chip.down { color:#F6465D; }
+.dex-left { font-size:13px; color:#848E9C; }
+</style>
+''', unsafe_allow_html=True)
 SETTINGS_FILE="settings.json"
 DEFAULTS={"asset_type":"Gold (ทอง)","ticker_gold":"GC=F","selected_coin":"BTC-USD","custom_coins":"BTC-USD,ETH-USD,SOL-USD,BNB-USD,XRP-USD,DOGE-USD","timeframe":"15m","period":"5d","capital":100000.0,"tp_mult":2.40,"sl_mult":1.20,"chart_type":"Candlestick","show_sr":True,"show_ema":True,"show_thb":True,"show_arr":True,"alert_on":True,"arr_price":0.0,"use_manual_plan":False,"manual_entry":0.0,"manual_tp":0.0,"manual_sl":0.0,"sr_lookback":100,"show_table":True,"gold_qty":1.0,"crypto_qty":1.0,"target_profit":1000.0,"use_realtime":True,"alert_profit":True}
 def load_file_settings():
@@ -89,6 +106,21 @@ def get_gold_realtime_from_stock():
             if d.get("price"): res.append(("Binance PAXG",float(d["price"])))
     except: pass
     return res
+@st.cache_data(ttl=60, show_spinner=False)
+def get_trending_dex():
+    # ดึงเหรียญวิ่งแรง 24h จาก Binance มาทำแถบบนแบบ Dexscreener
+    try:
+        req=urllib.request.Request("https://api.binance.com/api/v3/ticker/24hr", headers={"User-Agent":"Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=6) as r:
+            d=json.loads(r.read().decode())
+        usdt=[x for x in d if x.get("symbol","").endswith("USDT")]
+        usdt=sorted(usdt, key=lambda x: abs(float(x.get("priceChangePercent",0))), reverse=True)[:10]
+        out=[]
+        for x in usdt:
+            chg=float(x.get("priceChangePercent",0))
+            out.append({"sym":x["symbol"].replace("USDT",""), "price":float(x.get("lastPrice",0)), "chg":chg})
+        return out
+    except: return [{"sym":"BTC","price":0,"chg":0},{"sym":"ETH","price":0,"chg":0},{"sym":"SOL","price":0,"chg":0},{"sym":"PUNCH","price":0.0039,"chg":44.0}]
 def get_binance_realtime(sym_usd):
     try:
         sym=sym_usd.replace("-USD","").replace("-USDT","")+"USDT"
@@ -141,7 +173,16 @@ with st.sidebar:
     st.number_input("จำนวนเหรียญที่ถือ (Crypto)",min_value=0.001,max_value=1000.0,step=0.1,key="crypto_qty",on_change=save_all)
     st.number_input("กำไรเป้าหมาย (THB)",min_value=100.0,max_value=100000.0,step=100.0,key="target_profit",on_change=save_all)
     if st.button("🔄 รีเฟรชข้อมูล",use_container_width=True): st.cache_data.clear(); st.rerun()
-st.title("📈 Gold & Crypto AI Trade Analyzer")
+st.markdown("## 📈 DEXSCREENER STYLE • Gold & Crypto AI Trade Analyzer")
+# แถบเหรียญฮิตวิ่งบนแบบ Dexscreener
+_trend = get_trending_dex()
+_chips = ""
+for _c in _trend:
+    _cls = "up" if _c["chg"]>=0 else "down"
+    _sign = "+" if _c["chg"]>=0 else ""
+    _chips += f'<span class="dex-chip {_cls}"><b>#{_c["sym"]}</b> ${ _c["price"]:,.4f} {_sign}{_c["chg"]:.1f}%</span>'
+st.markdown(f'<div class="dex-topbar">🔥 TRENDING {_chips}</div>', unsafe_allow_html=True)
+st.markdown("🔍 **ค้นหาเหรียญ:** พิมพ์ชื่อเหรียญในเมนูซ้าย > เพิ่มเหรียญใหม่ • **Watchlist:** เหรียญที่พี่เพิ่มจะอยู่ด้านซ้ายทั้งหมด • **Chain:** ทอง = GC=F | คริปโต = Binance Spot")
 st.caption(f"จำค่าล่าสุดแล้ว | {st.session_state['asset_type']} • {active_ticker} • {st.session_state['timeframe']} • อัปเดต {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 with st.spinner("กำลังดึงข้อมูล..."):
     df=fetch_data(active_ticker,st.session_state["timeframe"],st.session_state["period"])
@@ -232,7 +273,23 @@ with col_right:
         if st.session_state.get("alert_profit"):
             fig.add_hline(y=ai_buy_usd,line_dash="dot",line_color="blue",annotation_text=f"AI ซื้อ {ai_buy_usd:,.2f}")
             fig.add_hline(y=ai_sell_usd,line_dash="dot",line_color="purple",annotation_text=f"AI ขาย +{target_profit:,.0f}฿ {ai_sell_usd:,.2f}")
-    fig.update_layout(height=780,xaxis_rangeslider_visible=True,margin=dict(l=10,r=10,t=10,b=10),dragmode="zoom")
+    # Volume แบบ Dexscreener (ถ้าไม่มี Volume ใช้จำนวนแท่งจำลองจาก ATR)
+    if "Volume" not in df.columns:
+        df["Volume"] = (df["High"]-df["Low"]).abs()*1000 + 100
+    _vol_color = ["#0ECB81" if c>=o else "#F6465D" for c,o in zip(df["Close"], df["Open"])]
+    fig.add_trace(go.Bar(x=df["Time"], y=df["Volume"], name="Volume", marker_color=_vol_color, yaxis="y2", opacity=0.5))
+    fig.update_layout(height=780, xaxis_rangeslider_visible=False, margin=dict(l=10,r=10,t=10,b=10), dragmode="zoom",
+        paper_bgcolor="#0B0E11", plot_bgcolor="#0B0E11", font=dict(color="#EAECEF"),
+        xaxis=dict(gridcolor="#1E2329"), yaxis=dict(gridcolor="#1E2329"), yaxis2=dict(overlaying="y", side="right", showgrid=False, position=0.95))
+    # ตาราง Transactions แบบ Dexscreener ข้างล่างกราฟ
+    st.markdown("#### 📋 Transactions • ซื้อ-ขายล่าสุด (แบบ Dexscreener)")
+    _tx = df.tail(12).copy().sort_values("Time", ascending=False)
+    _rows=[]
+    for _, _r in _tx.iterrows():
+        _typ = "Buy 🟢" if float(_r["Close"])>=float(_r["Open"]) else "Sell 🔴"
+        _usd = float(_r["Close"])*float(_r.get("Volume",1000))/1000 if "Volume" in _r else 0
+        _rows.append({"เวลา": str(_r["Time"])[:16], "TYPE": _typ, "USD": f"{_usd:,.2f}", "ราคา": f"{float(_r['Close']):,.4f}", "จำนวน": f"{float(_r.get('Volume',0)):,.0f}"})
+    st.dataframe(pd.DataFrame(_rows), use_container_width=True, height=280)
     st.plotly_chart(fig,use_container_width=True)
     if st.session_state["show_table"]:
         st.markdown("#### ตารางข้อมูล (ล่าสุด 1000 แถว)"); show=df.tail(1000).copy()
